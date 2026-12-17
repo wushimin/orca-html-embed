@@ -1,7 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { normalizeHeight, validateHtml, escapeHtml, MAX_BYTES, readHtml, assetUrl } from '../src/main.js';
+import { normalizeHeight, normalizeViewMode, formatSize, validateHtml, escapeHtml, MAX_BYTES, readHtml, assetUrl } from '../src/main.js';
+
+test('legacy blocks and unrecognized layouts always use the interactive preview', () => {
+  for (const mode of ['text', 'card', 'preview']) assert.equal(normalizeViewMode(mode), mode);
+  for (const invalid of [undefined, null, '', 'toString', '__proto__', ['card'], 1, 'text ohe-expanded']) {
+    assert.equal(normalizeViewMode(invalid), 'preview');
+  }
+});
+
+test('card labels omit unknown sizes and format saved UTF-8 bytes', () => {
+  for (const invalid of [undefined, 0, -1, 1.5, '900', MAX_BYTES + 1]) assert.equal(formatSize(invalid), '');
+  assert.equal(formatSize(new TextEncoder().encode('图表').byteLength), '6 B');
+  assert.equal(formatSize(1536), '1.5 KB');
+  assert.equal(formatSize(MAX_BYTES), '5 MB');
+});
 
 test('viewport sizes are bounded, rounded and cannot become CSS injection', () => {
   assert.equal(normalizeHeight('680'), 680);

@@ -2,6 +2,12 @@
 
 本目录供项目 README 引用，展示插件在真实虎鲸笔记中的界面和操作结果。
 
+## 三种视图
+
+2026-12-17 在 Windows、Orca Note 1.105.0 和插件 1.1.0 中采集 [three-views.png](three-views.png)。同一份 [interactive-demo.html](../../examples/interactive-demo.html) 插入三次，依次选择文本、卡片和预览。在预览中筛选已完成项目，再点击示例 C。截图仅保留这三个演示块。
+
+## 1.0.1 基础操作
+
 - 采集日期：2026-11-26。
 - 环境：Windows、Orca Note 1.101.0、Orca HTML Embed 1.0.1。
 - 内容：仓库的 [interactive-demo.html](../../examples/interactive-demo.html)，采用原创虚构数据。

@@ -3,6 +3,7 @@ export const TYPE = 'orca-html-embed.html';
 export const MAX_BYTES = 5 * 1024 * 1024;
 // DOM serialization may expand escaped attributes; derived previews also include our bridge.
 const MAX_PREVIEW_BYTES = MAX_BYTES * 6 + 65536;
+const PREVIEW_VERSION = 2; // Forward Escape from interactive previews generated on save.
 let pluginName;
 let active = false;
 let generation = 0;
@@ -10,6 +11,18 @@ const disposers = [];
 const dialogs = new Set();
 const pendingReads = new Map();
 const readControllers = new Set();
+const VIEWS = { text: '文本视图', card: '卡片视图', preview: '预览视图' };
+
+export function normalizeViewMode(value) {
+  return typeof value === 'string' && Object.hasOwn(VIEWS, value) ? value : 'preview';
+}
+
+export function formatSize(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_BYTES) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${+(bytes / 1024).toFixed(1)} KB`;
+  return `${+(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function normalizeHeight(value) {
   const number = Number(value);
@@ -67,6 +80,10 @@ function frameBridge(channel) {
     measure();
   });
   addEventListener('load', measure);
+  // Keyboard events in an isolated frame do not bubble up to the host.
+  addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.defaultPrevented) send({ kind: 'escape' });
+  });
   document.addEventListener('click', event => {
     const link = event.target.closest?.('a[href]');
     if (!link) return;
@@ -175,11 +192,12 @@ async function storeHtml(html) {
 async function prepareContent(values, previous, previousHtml) {
   const sameHtml = values.html === previousHtml;
   const original = sameHtml && previous?.src ? { src: previous.src, html: undefined } : await storeHtml(values.html);
-  if (sameHtml && previous?.previewSrc && previous.previewVersion === 1 &&
+  original.byteSize = new TextEncoder().encode(values.html).byteLength;
+  if (sameHtml && previous?.previewSrc && previous.previewVersion === PREVIEW_VERSION &&
       (previous.scripts !== false) === values.scripts && (previous.network === true) === values.network) {
     try {
       await readHtml({ src: previous.previewSrc }, { preview: true });
-      return { ...original, previewSrc: previous.previewSrc, previewChannel: previous.previewChannel, previewVersion: 1 };
+      return { ...original, previewSrc: previous.previewSrc, previewChannel: previous.previewChannel, previewVersion: PREVIEW_VERSION };
     } catch { /* Recreate a missing preview from the still-readable original. */ }
   }
   const previewChannel = crypto.randomUUID();
@@ -187,7 +205,7 @@ async function prepareContent(values, previous, previousHtml) {
   try {
     const previewSrc = await orca.invokeBackend('upload-asset-binary', 'text/html', new TextEncoder().encode(previewHtml).buffer);
     if (typeof previewSrc !== 'string' || await readHtml({ src: previewSrc }, { preview: true }) !== previewHtml) throw new Error('预览资源回读校验失败。');
-    return { ...original, previewSrc, previewChannel, previewVersion: 1 };
+    return { ...original, previewSrc, previewChannel, previewVersion: PREVIEW_VERSION };
   } catch (error) {
     console.warn('[orca-html-embed] Compatible preview unavailable.', error);
     return { ...original, previewSrc: undefined, previewChannel: undefined, previewVersion: undefined };
@@ -220,6 +238,9 @@ function showEditor(initial, onSave) {
   const file = element('input', { type: 'file', accept: '.html,.htm,text/html', 'aria-label': '选择 HTML 文件' });
   const source = element('textarea', { value: initial.html || '', spellcheck: false, placeholder: '<!doctype html>\n<html>…</html>', 'aria-label': 'HTML 源码' });
   const height = element('input', { type: 'number', min: 240, max: 2000, step: 20, value: normalizeHeight(initial.height) });
+  const view = element('select', { className: 'ohe-view-select' },
+    Object.entries(VIEWS).map(([value, text]) => element('option', { value, text })));
+  view.value = normalizeViewMode(initial.viewMode);
   const scripts = element('input', { type: 'checkbox', checked: initial.scripts !== false });
   const network = element('input', { type: 'checkbox', checked: initial.network === true });
   const status = element('p', { className: 'ohe-status', role: 'status' });
@@ -257,7 +278,7 @@ function showEditor(initial, onSave) {
     element('h2', { text: initial.html ? '编辑 HTML 嵌入' : '嵌入 HTML' }),
     element('p', { text: '导入单个 HTML 文件，或粘贴源码。图片、样式和图表库请内嵌在文件中。' }),
     label('选择文件', file), label('标题', title), label('HTML 源码', source),
-    element('div', { className: 'ohe-options' }, [label('显示高度（像素）', height), label('启用交互脚本', scripts), label('允许联网资源', network)]),
+    element('div', { className: 'ohe-options' }, [label('显示视图', view), label('预览高度（像素）', height), label('启用交互脚本', scripts), label('允许联网资源', network)]),
     element('p', { className: 'ohe-hint', text: '默认离线显示；相对路径资源不会随文件导入。脚本在隔离区域运行。' }),
     status, element('div', { className: 'ohe-actions' }, [cancel, save]),
   ]);
@@ -268,7 +289,8 @@ function showEditor(initial, onSave) {
       validateHtml(source.value);
       if (!active || generation !== token) throw new Error('插件已重新加载，请重新打开编辑器。');
       saving = true; save.disabled = true; cancel.disabled = true; status.textContent = '正在保存…';
-      const values = { title: title.value.trim() || 'HTML 内容', html: source.value, height: normalizeHeight(height.value), scripts: scripts.checked, network: network.checked };
+      const values = { title: title.value.trim() || 'HTML 内容', html: source.value, viewMode: normalizeViewMode(view.value),
+        height: normalizeHeight(height.value), scripts: scripts.checked, network: network.checked };
       await onSave(values, token);
       if (alive) close();
     } catch (error) {
@@ -349,23 +371,28 @@ export function HtmlBlock(props) {
   const [measured, setMeasured] = useState(null);
   const frame = useRef(null);
   const surface = useRef(null);
+  const viewMode = normalizeViewMode(repr.viewMode);
+  const showPreview = expanded || viewMode === 'preview';
+  const title = repr.title || 'HTML 内容';
   const channel = useMemo(() => repr.previewChannel || crypto.randomUUID(), [revision, repr.previewChannel, repr.src, repr.html, repr.scripts, repr.network]);
   useEffect(() => {
     let live = true;
     setHtml(null); setError(''); setMeasured(null);
+    if (!showPreview) return;
     readHtml(repr).then(value => { if (live) setHtml(value); }, e => { if (live) setError(e.message); });
     return () => { live = false; };
-  }, [repr.src, repr.html, revision]);
+  }, [showPreview, repr.src, repr.html, revision]);
   useEffect(() => {
-    setMeasured(null);
+    if (!showPreview) return;
     const receive = event => {
-      if (event.source !== frame.current?.contentWindow || event.data?.source !== 'orca-html-embed' || event.data?.channel !== channel) return;
+      if (!frame.current || event.source !== frame.current.contentWindow || event.data?.source !== 'orca-html-embed' || event.data?.channel !== channel) return;
       if (event.data.kind === 'height' && Number.isFinite(event.data.height)) setMeasured(normalizeHeight(event.data.height));
+      if (event.data.kind === 'escape') setExpanded(false);
       if (event.data.kind === 'link') orca.notify('info', '如需打开资料来源链接，请先导出 HTML，再用浏览器打开。');
     };
     window.addEventListener('message', receive);
     return () => window.removeEventListener('message', receive);
-  }, [channel, revision]);
+  }, [showPreview, channel, revision]);
   useEffect(() => {
     if (!expanded) return;
     // Top-layer placement avoids the editor's containing blocks and clipping.
@@ -375,23 +402,52 @@ export function HtmlBlock(props) {
     window.addEventListener('keydown', escape);
     return () => { window.removeEventListener('keydown', escape); if (node.matches(':popover-open')) node.hidePopover(); };
   }, [expanded]);
-  const documentHtml = useMemo(() => html == null ? '' : buildSrcDoc(html, { scripts: repr.scripts !== false, network: repr.network === true }, channel), [html, repr.scripts, repr.network, channel]);
   const repoDir = orca.state.repoDir || `${orca.state.dataDir}/repos/${orca.state.repo}`;
-  const previewUrl = repr.previewSrc ? assetUrl(orca.utils.getAssetPath(repr.previewSrc), repoDir) : undefined;
+  const previewUrl = showPreview && repr.previewSrc ? assetUrl(orca.utils.getAssetPath(repr.previewSrc), repoDir) : undefined;
+  const documentHtml = useMemo(() => !showPreview || previewUrl || html == null ? undefined :
+    buildSrcDoc(html, { scripts: repr.scripts !== false, network: repr.network === true }, channel),
+    [showPreview, previewUrl, html, repr.scripts, repr.network, channel]);
   const button = (text, task, disabled = false) => h('button', { type: 'button', disabled, onClick: event => { event.stopPropagation(); run(task); } }, text);
-  const content = h('section', { ref: surface, popover: expanded ? 'manual' : undefined, className: `ohe-block${expanded ? ' ohe-expanded' : ''}`, 'aria-label': repr.title || 'HTML 嵌入', contentEditable: false, onPointerDown: e => e.stopPropagation() },
-    h('header', { className: 'ohe-bar' },
-      h('strong', { className: 'ohe-title', title: repr.title }, repr.title || 'HTML 内容'),
-      h('span', { className: 'ohe-mode' }, repr.network ? '允许联网' : '离线'),
-      button('编辑', () => editBlock(id, repr, context), !writable),
-      button('重载', () => setRevision(v => v + 1)),
-      button('适应内容', () => updateRepr(id, { height: measured }, context), !writable || repr.scripts === false || measured == null || expanded),
-      button(expanded ? '收起' : '展开', () => setExpanded(v => !v)),
-      button('导出', () => downloadHtml(html, repr.title), html == null),
-    ),
-    !previewUrl && repr.scripts !== false ? h('p', { className: 'ohe-preview-note' }, '交互预览尚未生成，请点击“编辑”重新保存。') : null,
-    error ? h('div', { className: 'ohe-error', role: 'alert' }, error, ' 请点击编辑重新导入文件，或重载重试。') : html == null ? h('p', { className: 'ohe-loading' }, '正在加载 HTML…') :
-      h('iframe', { key: `${channel}:${revision}`, ref: frame, className: 'ohe-frame', title: repr.title || 'HTML 内容', src: previewUrl, srcDoc: previewUrl ? undefined : documentHtml,
+  const selector = !expanded && h('select', {
+    className: 'ohe-view-select', value: viewMode, disabled: !writable,
+    'aria-label': '显示视图', title: writable ? '切换此 HTML 块的视图' : '只读模式下无法更改视图',
+    onClick: event => event.stopPropagation(),
+    onKeyDown: event => event.stopPropagation(),
+    onChange: event => {
+      const next = normalizeViewMode(event.target.value);
+      if (writable && next !== viewMode) run(() => updateRepr(id, { viewMode: next }, context));
+    },
+  }, Object.entries(VIEWS).map(([value, label]) => h('option', { key: value, value }, label)));
+  const edit = button('编辑', () => editBlock(id, repr, context), !writable);
+  const download = button('导出', async () => downloadHtml(html ?? await readHtml(repr), title), showPreview && html == null);
+  const network = repr.network === true ? '允许联网' : '离线';
+  const bar = showPreview
+    ? h('header', { className: 'ohe-bar' },
+        h('strong', { className: 'ohe-title', title }, title),
+        h('span', { className: 'ohe-mode' }, network),
+        selector, edit,
+        button('重载', () => setRevision(v => v + 1)),
+        button('适应内容', () => updateRepr(id, { height: measured }, context), !writable || repr.scripts === false || measured == null || expanded),
+        button(expanded ? '收起' : '展开', () => setExpanded(v => !v)),
+        download)
+    : h('div', { className: 'ohe-compact' },
+        h('button', { type: 'button', className: 'ohe-open', title: `展开查看：${title}`, 'aria-label': `展开查看 ${title}`,
+          onClick: event => { event.stopPropagation(); setExpanded(true); } },
+          h('span', { className: 'ohe-icon', 'aria-hidden': true }, viewMode === 'text' ? '</>' : 'HTML'),
+          h('span', { className: 'ohe-info' },
+            h('span', { className: 'ohe-name' }, title),
+            viewMode === 'card' && h('span', { className: 'ohe-meta' },
+              ['HTML 文档', formatSize(repr.byteSize), network, repr.scripts === false ? '静态' : '可交互'].filter(Boolean)
+                .map((label, i) => h('span', { key: i }, (i ? ' · ' : '') + label))))),
+        viewMode === 'card' ? h('div', { className: 'ohe-card-actions' }, selector, edit, download) : selector);
+  // Keep the same surface and frame while expanding an inline preview.
+  const content = h('section', { ref: surface, popover: expanded ? 'manual' : undefined,
+    className: `ohe-block ohe-${showPreview ? 'preview' : viewMode}${expanded ? ' ohe-expanded' : ''}`,
+    'aria-label': title, contentEditable: false, onPointerDown: e => e.stopPropagation() },
+    bar,
+    showPreview && !previewUrl && repr.scripts !== false ? h('p', { className: 'ohe-preview-note' }, '交互预览尚未生成，请点击“编辑”重新保存。') : null,
+    !showPreview ? null : error ? h('div', { className: 'ohe-error', role: 'alert' }, error, ' 请点击编辑重新导入文件，或重载重试。') : html == null ? h('p', { className: 'ohe-loading' }, '正在加载 HTML…') :
+      h('iframe', { key: `${channel}:${revision}`, ref: frame, className: 'ohe-frame', title, src: previewUrl, srcDoc: documentHtml,
         sandbox: repr.scripts === false ? '' : 'allow-scripts', referrerPolicy: 'no-referrer',
         allow: "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'",
         style: { height: expanded ? 'calc(100vh - 110px)' : `${normalizeHeight(repr.height)}px` } }),
@@ -407,6 +463,28 @@ const CSS = `
 .ohe-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 10px;background:var(--orca-color-bg-2,#f4f6f9);border-bottom:1px solid var(--orca-color-border,#d2d7e0)}
 .ohe-title{flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.ohe-mode{font-size:11px;opacity:.65;margin-right:6px}
 .ohe-block button,.ohe-dialog button{border:1px solid var(--orca-color-border,#cbd2db);border-radius:5px;padding:5px 9px;cursor:pointer;background:var(--orca-color-bg-1,#fff);color:inherit;font:inherit;font-size:12px}.ohe-block button:hover,.ohe-dialog button:hover{filter:brightness(.94)}.ohe-block button:disabled,.ohe-dialog button:disabled{opacity:.45;cursor:default}
+.ohe-view-select{box-sizing:border-box;max-width:100%;font:inherit;font-size:12px;line-height:1.5;padding:4px 5px;border:1px solid var(--orca-color-border,#cbd2db);border-radius:5px;background:var(--orca-color-bg-1,#fff);color:inherit;cursor:pointer}
+.ohe-view-select:disabled{opacity:.65;cursor:default}
+.ohe-compact{display:flex;align-items:center;gap:6px;min-width:0}
+.ohe-block .ohe-open{display:flex;align-items:center;gap:10px;min-width:0;padding:0;border:0;text-align:left;background:transparent;font:inherit;color:inherit}
+.ohe-info{display:flex;flex-direction:column;min-width:0;gap:3px}
+.ohe-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ohe-open:hover .ohe-name,.ohe-open:focus-visible .ohe-name{text-decoration:underline;text-underline-offset:3px}
+.ohe-icon{flex:none;color:#128181;background:#12818119;font:bold 11px/1.3 ui-monospace,monospace;padding:3px;border-radius:4px}
+.ohe-text{border:0;border-radius:0;background:transparent;overflow:visible;color:inherit}
+.ohe-text .ohe-open{gap:6px;color:var(--orca-color-primary-5,#1876b5)}
+.ohe-text .ohe-view-select{flex:none;padding:2px;border-color:transparent;background:transparent;opacity:.7}
+.ohe-text .ohe-view-select:hover,.ohe-text .ohe-view-select:focus{opacity:1;border-color:var(--orca-color-border,#cbd2db)}
+.ohe-view-select option{background:var(--orca-color-bg-1,#fff);color:var(--orca-color-text-1,#222)}
+.ohe-card{max-width:640px}
+.ohe-card .ohe-compact{padding:12px;flex-wrap:wrap}
+.ohe-card .ohe-open{flex:1 1 246px;max-width:100%}
+.ohe-card-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-inline-start:auto;max-width:100%}
+.ohe-card .ohe-icon{display:grid;place-items:center;width:40px;height:40px;border-radius:9px;background:#147874;color:white;font-size:13px}
+.ohe-card .ohe-name{font-size:14px;font-weight:600}
+.ohe-meta{font-size:12px;line-height:1.5;opacity:.7;overflow-wrap:anywhere}
+.ohe-meta span{display:inline-block;white-space:pre-wrap}
+.ohe-block :is(button,select):focus-visible{outline:2px solid #3586cc;outline-offset:-2px}
 .ohe-frame{display:block;width:100%;border:0;background:white;color-scheme:light}.ohe-error,.ohe-loading{padding:22px;font-size:13px}.ohe-error{color:var(--orca-color-dangerous-5,#b32d37)}
 .ohe-preview-note{font-size:12px;padding:8px 12px;margin:0;color:var(--orca-color-text-2,#777)}
 .ohe-expanded{position:fixed;inset:28px;margin:0;padding:0;width:auto;height:auto;z-index:10000;box-shadow:0 0 0 100vmax #0009;display:flex;flex-direction:column}.ohe-expanded .ohe-frame{flex:1;min-height:0}.ohe-expanded .ohe-bar{flex-shrink:0}.ohe-shell,.ohe-content{min-width:0}
